@@ -13,6 +13,7 @@ import 'package:obtainium/custom_errors.dart';
 import 'package:obtainium/models/version_plan.dart';
 import 'package:obtainium/providers/apps_provider.dart';
 import 'package:obtainium/providers/source_provider.dart';
+import 'package:obtainium/services/app_list_subscriptions.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 typedef AdbProgress = void Function(Map<String, dynamic> progress);
@@ -225,6 +226,35 @@ final Map<String, AdbCommand> adbCommands = {
     },
     params: {'input': 'Name of the input the JSON was written to.'},
   ),
+  'subscriptions': AdbCommand(
+    'Lists the app list subscriptions.',
+    (apps, _) => _subscriptions(apps),
+  ),
+  'subscribe': AdbCommand(
+    'Subscribes to an app list and syncs it. The token for GitHub is used for '
+    'lists in private repositories.',
+    (apps, request) async {
+      final url = request.require('url');
+      apps.addSubscription(url);
+      return _sync(apps);
+    },
+    params: {'url': 'HTTPS URL of the list, or its page on GitHub.'},
+  ),
+  'unsubscribe': AdbCommand('Removes a subscription. Its apps stay.', (
+    apps,
+    request,
+  ) async {
+    final url = request.require('url');
+    if (!apps.settingsProvider.appListSubscriptions.contains(url)) {
+      throw AdbError('NOT_FOUND', 'No such subscription: $url');
+    }
+    await apps.removeSubscription(url);
+    return _subscriptions(apps);
+  }, params: {'url': 'As in subscriptions.'}),
+  'sync': AdbCommand(
+    'Applies changes of the subscribed app lists. check does this too.',
+    (apps, _) => _sync(apps),
+  ),
 };
 
 Map<String, dynamic> _help() => {
@@ -238,6 +268,22 @@ Map<String, dynamic> _help() => {
     for (final MapEntry(:key, :value) in adbCommands.entries)
       key: {'help': value.help, 'params': value.params},
   },
+};
+
+Future<List<Map<String, dynamic>>> _subscriptions(AppsProvider apps) async => [
+  for (final s in await AppListSubscriptionStore.instance.load(
+    apps.settingsProvider.appListSubscriptions,
+  ))
+    {
+      'url': s.url,
+      'synced': s.lastSync?.toUtc().toIso8601String(),
+      if (s.lastError != null) 'error': s.lastError,
+    },
+];
+
+Future<Object?> _sync(AppsProvider apps) async => {
+  'changed': await apps.syncSubscriptions(),
+  'subscriptions': await _subscriptions(apps),
 };
 
 /// The app as `list` shows it.

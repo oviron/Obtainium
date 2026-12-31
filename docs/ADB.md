@@ -11,6 +11,14 @@ adb shell "content read --uri 'content://dev.imranr.obtainium.adb/list?updates=t
 - Quote the URI for the shell of the device, as above, and percent-encode the values.
 - It works while Obtainium is closed and the screen is off. If Obtainium is open, it shows the changes.
 
+[tools/obtainium-adb](../tools/obtainium-adb) does the quoting, and downloads and installs in one step (Python 3, no dependencies):
+
+```sh
+obtainium-adb list updates=true
+obtainium-adb install --updates
+obtainium-adb subscribe url=https://example.com/apps.json
+```
+
 ## Answers
 
 The answer is JSON Lines on stdout. Long commands report their progress, and the last line is the result:

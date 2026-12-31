@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Controls Obtainium on a phone over adb. Commands and answers: docs/ADB.md.
+
+  obtainium-adb help
+  obtainium-adb list updates=true
+  obtainium-adb install org.example.app ...   download and install without a prompt
+  obtainium-adb install --updates             the same for everything with an update
+  obtainium-adb import apps.json
+
+Answers are JSON Lines, the exit code is 1 if a command failed.
+"""
+import argparse
+import json
+import subprocess
+import sys
+from shlex import quote
+from urllib.parse import urlencode
+
+
+class Phone:
+    def __init__(self, serial, package):
+        self.adb = ["adb", *(["-s", serial] if serial else [])]
+        self.package = package or self.find_package()
+
+    def shell(self, command, **kwargs):
+        return subprocess.Popen([*self.adb, "shell", command], stdout=subprocess.PIPE, **kwargs)
+
+    def find_package(self):
+        listed, _ = self.shell("pm list packages dev.imranr.obtainium").communicate()
+        found = [line.partition(":")[2] for line in listed.decode().split()]
+        if len(found) != 1:
+            sys.exit(f"Choose with -p: {' '.join(found) or 'no Obtainium found'}")
+        return found[0]
+
+    def uri(self, path, params=None):
+        query = "?" + urlencode(params) if params else ""
+        return quote(f"content://{self.package}.adb/{path}{query}")
+
+    def run(self, command, **params):
+        """Runs a command, prints its progress and returns the final answer."""
+        answer = None
+        with self.shell(f"content read --uri {self.uri(command, params)}") as process:
+            for line in process.stdout:
+                try:
+                    answer = json.loads(line)
+                except ValueError:
+                    sys.exit(line.decode() + process.stdout.read().decode())
+                if "progress" in answer:
+                    print(line.decode().strip(), file=sys.stderr, flush=True)
+        if answer is None or "ok" not in answer:
+            sys.exit("No answer: is this Obtainium new enough?")
+        return answer
+
+    def write(self, name, data):
+        subprocess.run([*self.adb, "shell", f"content write --uri {self.uri(f'input/{name}')}"], input=data, check=True)
+
+    def install(self, app_id):
+        answer = self.run("download", id=app_id)
+        if not answer["ok"]:
+            return answer
+        download = answer["result"]
+        read = lambda f: f"content read --uri {self.uri('file', {'path': f['path']})}"
+        files, pm = download["files"], f"pm install -r -i {self.package}"
+        if len(files) == 1:
+            script = f"{read(files[0])} | {pm} -S {files[0]['size']}"
+        else:
+            size = sum(f["size"] for f in files)
+            script = f"s=$(pm install-create -r -i {self.package} -S {size} | tr -dc 0-9); " + "".join(
+                f"{read(f)} | pm install-write -S {f['size']} $s {i}.apk - || exit 1; " for i, f in enumerate(files)
+            ) + "pm install-commit $s"
+        output, _ = self.shell(script + " 2>&1").communicate()
+        if not output.strip().endswith(b"Success") and b"\nSuccess" not in b"\n" + output:
+            return {"ok": False, "error": {"code": "INSTALL_FAILED", "message": output.decode().strip()}}
+        for file in download.get("obb", []):
+            folder, name = f"/sdcard/Android/obb/{download['id']}", file["path"].rpartition("/")[2]
+            self.shell(f"mkdir -p {quote(folder)} && {read(file)} > {quote(f'{folder}/{name}')}").communicate()
+        return self.run("installed", **{k: download[k] for k in ("id", "version", "versionCode") if download[k] is not None})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("-s", metavar="SERIAL", help="device, as in adb -s")
+    parser.add_argument("-p", metavar="PACKAGE", help="package name of Obtainium, if there are several")
+    parser.add_argument("command")
+    parser.add_argument("arguments", nargs="*", help="name=value, or app IDs for install, or a file for import")
+    args, rest = parser.parse_known_args()
+    phone, arguments = Phone(args.s, args.p), args.arguments
+
+    if args.command == "install":
+        if rest == ["--updates"]:
+            answer = phone.run("list", updates="true")
+            arguments = [app["id"] for app in answer.get("result", [])]
+            # An update of Obtainium itself ends its process, so it goes last.
+            arguments.sort(key=lambda app_id: app_id == phone.package)
+        elif rest or not arguments:
+            parser.error("install needs app IDs or --updates")
+        answers = map(phone.install, arguments)
+    elif rest:
+        parser.error(f"unknown option {rest[0]}")
+    elif args.command == "import" and arguments:
+        with open(arguments[0], "rb") as file:
+            phone.write("import", file.read())
+        answers = [phone.run("import", input="import")]
+    else:
+        params = dict(argument.partition("=")[::2] for argument in arguments)
+        answers = [phone.run(args.command, **params)]
+
+    failed = False
+    for answer in answers:
+        print(json.dumps(answer, ensure_ascii=False), flush=True)
+        failed |= not answer["ok"]
+    sys.exit(failed)
+
+
+if __name__ == "__main__":
+    main()
