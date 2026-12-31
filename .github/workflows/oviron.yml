@@ -1,0 +1,85 @@
+# Personal build: upstream plus our patches that wait for their PRs, as a separate app (dev.imranr.obtainium.oviron)
+# with its own key. Run on branch `oviron`; raise `revision` for another build of the same upstream version.
+name: Personal build
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Build number within the upstream version
+        default: '1'
+permissions:
+  contents: write
+concurrency: oviron
+jobs:
+  # The checks and the build run side by side; nothing is published unless all of them pass.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        run:
+          - flutter analyze
+          - flutter test --total-shards 2 --shard-index 0
+          - flutter test --total-shards 2 --shard-index 1
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with: {channel: stable, cache: true}
+      - run: flutter pub get && ${{ matrix.run }}
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      REV: ${{ inputs.revision }}
+      CERT: cd0f8064f7f70705117bcdc1840669eb8615e9ffb8d236b9664f97080a3b6404
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with: {channel: stable, cache: true}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '21'}
+      - run: flutter pub get
+      - name: Build and sign
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9]{1,2}$ ]]
+          name=$(sed -n 's/^version: \([^+]*\)+.*/\1/p' pubspec.yaml) code=$(sed -n 's/^version: .*+//p' pubspec.yaml)
+          ver=$name-r$REV
+          base64 -d <<<"$KEYSTORE" > "$RUNNER_TEMP/key.jks"
+          printf 'storeFile=%s\nstorePassword=%s\nkeyPassword=%s\nkeyAlias=obtainium\n' "$RUNNER_TEMP/key.jks" "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > android/key.properties
+          flutter build apk --release --flavor normal --target-platform android-arm64 --build-name "$ver" --build-number "$((code * 100 + 10#$REV))" --dart-define=APP_VERSION="$ver"
+          apk=$RUNNER_TEMP/obtainium-$ver.apk
+          cp build/app/outputs/flutter-apk/app-normal-release.apk "$apk"
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          [ "$("$signer" verify --print-certs "$apk" | sed -n 's/.*SHA-256 digest: //p' | head -1)" = "$CERT" ] || { echo '::error::signed with another key'; exit 1; }
+          mkdir out && cp "$apk" out/
+      - uses: actions/upload-artifact@v4
+        with: {name: apk, path: out/*.apk, if-no-files-found: error, retention-days: 3}
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: apk}
+      - run: |
+          set -euo pipefail
+          apk=$(ls obtainium-*.apk) ver=${apk#obtainium-}
+          ver=${ver%.apk} name=${ver%-r*}
+          # GitHub answers 5xx now and then: an hour of building is not lost to that
+          for i in 1 2 3 4; do
+            gh release view "v$ver" >/dev/null 2>&1 && gh release upload "v$ver" "$apk" --clobber && exit 0
+            gh release create "v$ver" "$apk" --target "$GITHUB_SHA" --title "Obtainium $ver" --notes "Obtainium $name with app list subscriptions (ImranR98/Obtainium#3704), control from adb (ImranR98/Obtainium#3710, docs/ADB.md) and fixes from open pull requests, listed in the commits of branch oviron." && exit 0
+            sleep $((i * 20))
+          done
+          exit 1
